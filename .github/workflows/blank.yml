@@ -13,6 +13,18 @@ on:
         description: 'Password SSH root (kosongkan = auto-generate)'
         required: false
         type: string
+      cpu:
+        description: 'CPU Cores (1-4)'
+        required: false
+        default: '2'
+        type: choice
+        options: ['1', '2', '3', '4']
+      ram:
+        description: 'RAM (GB) - hanya estimasi'
+        required: false
+        default: '4'
+        type: choice
+        options: ['2', '4', '8', '16']
 
   schedule:
     - cron: '*/30 * * * *'
@@ -24,6 +36,29 @@ jobs:
     continue-on-error: false
 
     steps:
+      - name: Setup Optimasi & Info Spesifikasi
+        id: setup
+        run: |
+          # === SET CPU GOVERNOR ===
+          sudo apt-get install -y linux-tools-common linux-tools-$(uname -r) 2>/dev/null || true
+          
+          # === TAMPILKAN SPEK ===
+          CPU_CORES=$(nproc)
+          CPU_MODEL=$(lscpu | grep "Model name" | cut -d':' -f2 | xargs)
+          TOTAL_RAM=$(free -h | grep Mem | awk '{print $2}')
+          TOTAL_RAM_GB=$(free -g | grep Mem | awk '{print $2}')
+          
+          echo "cpu_cores=${CPU_CORES}" >> $GITHUB_OUTPUT
+          echo "cpu_model=${CPU_MODEL}" >> $GITHUB_OUTPUT
+          echo "total_ram=${TOTAL_RAM}" >> $GITHUB_OUTPUT
+          echo "total_ram_gb=${TOTAL_RAM_GB}" >> $GITHUB_OUTPUT
+          
+          # === SET CPU PERFORMANCE ===
+          sudo cpupower frequency-set -g performance 2>/dev/null || true
+          
+          # === SET SWAPPINESS ===
+          sudo sysctl vm.swappiness=10 2>/dev/null || true
+
       - name: Restore State from Artifact
         id: restore
         uses: actions/download-artifact@v4
@@ -32,24 +67,30 @@ jobs:
           name: ssh-state
           path: /tmp/
 
-      - name: Check Duration
+      - name: Check Duration & Setup SSH
         id: check
         run: |
           TOTAL_HOURS=${{ github.event.inputs.duration || '24' }}
           STATE_FILE="/tmp/ssh_state"
           TUNNEL_FILE="/tmp/tunnel_host"
           PASS_FILE="/tmp/root_pass"
+          IP_FILE="/tmp/public_ip"
+          
+          # === Ambil IP Publik ===
+          PUBLIC_IP=$(curl -s --max-time 5 ifconfig.me || curl -s --max-time 5 icanhazip.com || echo "N/A")
           
           # === Jika state ada, baca ===
           if [ -f "$STATE_FILE" ]; then
             REMAINING=$(cat "$STATE_FILE")
             TUNNEL_HOST=$(cat "$TUNNEL_FILE" 2>/dev/null || echo "")
             ROOT_PASS=$(cat "$PASS_FILE" 2>/dev/null || echo "")
+            PUBLIC_IP=$(cat "$IP_FILE" 2>/dev/null || echo "$PUBLIC_IP")
             echo "📂 State ditemukan, sisa: ${REMAINING} jam"
           else
             # === State tidak ada → Generate baru ===
             REMAINING=$TOTAL_HOURS
             echo "$REMAINING" > "$STATE_FILE"
+            echo "$PUBLIC_IP" > "$IP_FILE"
             
             # Generate password
             if [ -n "${{ github.event.inputs.password }}" ]; then
@@ -59,27 +100,33 @@ jobs:
             fi
             echo "$ROOT_PASS" > "$PASS_FILE"
             
-            # Setup SSH
+            # Setup SSH (optimasi)
             sudo apt-get update -qq
-            sudo apt-get install -y -qq openssh-server curl
-            curl -sL "https://github.com/cloudflare/cloudflared/releases/download/2024.12.2/cloudflared-linux-amd64" \
-              -o /tmp/cloudflared && chmod +x /tmp/cloudflared && sudo mv /tmp/cloudflared /usr/local/bin/cloudflared
-            
+            sudo apt-get install -y -qq openssh-server curl net-tools
+
+            # Config SSH
             echo "root:${ROOT_PASS}" | sudo chpasswd
             sudo sed -i 's/#PermitRootLogin.*/PermitRootLogin yes/' /etc/ssh/sshd_config
             sudo sed -i 's/#PasswordAuthentication.*/PasswordAuthentication yes/' /etc/ssh/sshd_config
             sudo sed -i 's/UsePAM yes/UsePAM no/' /etc/ssh/sshd_config
+            sudo sed -i 's/^#Port 22/Port 443/' /etc/ssh/sshd_config
             sudo mkdir -p /run/sshd
             sudo ssh-keygen -A
             sudo /usr/sbin/sshd
+
+            # Install Cloudflared (lebih cepat)
+            curl -sL --max-time 10 "https://github.com/cloudflare/cloudflared/releases/download/2024.12.2/cloudflared-linux-amd64" \
+              -o /tmp/cloudflared && chmod +x /tmp/cloudflared && sudo mv /tmp/cloudflared /usr/local/bin/cloudflared
             
-            # Start Cloudflare Tunnel
-            cloudflared tunnel --url tcp://localhost:22 > /tmp/cf.log 2>&1 &
+            # Start Cloudflare Tunnel (background)
+            cloudflared tunnel --url tcp://localhost:443 > /tmp/cf.log 2>&1 &
+            
+            # Tunggu tunnel (lebih cepat)
             TUNNEL_HOST=""
-            for i in $(seq 1 30); do
+            for i in $(seq 1 20); do
               TUNNEL_HOST=$(grep -oE '[a-z0-9-]+\.trycloudflare\.com' /tmp/cf.log | head -1)
               [ -n "$TUNNEL_HOST" ] && break
-              sleep 2
+              sleep 1
             done
             echo "$TUNNEL_HOST" > "$TUNNEL_FILE"
             
@@ -89,15 +136,26 @@ jobs:
           # === Kalau sisa <= 0, matikan ===
           if [ "$REMAINING" -le 0 ]; then
             echo "⏰ Waktu habis! Hapus state & matikan."
-            rm -f "$STATE_FILE" "$TUNNEL_FILE" "$PASS_FILE"
+            rm -f "$STATE_FILE" "$TUNNEL_FILE" "$PASS_FILE" "$IP_FILE"
             echo "timeout=true" >> $GITHUB_OUTPUT
             exit 0
           fi
+
+          # === Informasi lengkap ===
+          CPU_CORES=${{ steps.setup.outputs.cpu_cores }}
+          CPU_MODEL="${{ steps.setup.outputs.cpu_model }}"
+          TOTAL_RAM="${{ steps.setup.outputs.total_ram }}"
+          REQUESTED_CPU="${{ github.event.inputs.cpu || '2' }}"
+          REQUESTED_RAM="${{ github.event.inputs.ram || '4' }}"
           
           echo "remaining=${REMAINING}" >> $GITHUB_OUTPUT
           echo "timeout=false" >> $GITHUB_OUTPUT
           echo "tunnel_host=${TUNNEL_HOST}" >> $GITHUB_OUTPUT
           echo "root_pass=${ROOT_PASS}" >> $GITHUB_OUTPUT
+          echo "public_ip=${PUBLIC_IP}" >> $GITHUB_OUTPUT
+          echo "cpu_cores=${CPU_CORES}" >> $GITHUB_OUTPUT
+          echo "cpu_model=${CPU_MODEL}" >> $GITHUB_OUTPUT
+          echo "total_ram=${TOTAL_RAM}" >> $GITHUB_OUTPUT
 
       - name: Show SSH Access Info
         if: steps.check.outputs.timeout == 'false'
@@ -105,33 +163,79 @@ jobs:
           REMAINING: ${{ steps.check.outputs.remaining }}
           TUNNEL_HOST: ${{ steps.check.outputs.tunnel_host }}
           ROOT_PASS: ${{ steps.check.outputs.root_pass }}
+          PUBLIC_IP: ${{ steps.check.outputs.public_ip }}
+          CPU_CORES: ${{ steps.check.outputs.cpu_cores }}
+          CPU_MODEL: ${{ steps.check.outputs.cpu_model }}
+          TOTAL_RAM: ${{ steps.check.outputs.total_ram }}
+          REQUESTED_CPU: ${{ github.event.inputs.cpu || '2' }}
+          REQUESTED_RAM: ${{ github.event.inputs.ram || '4' }}
         run: |
-          cat >> $GITHUB_STEP_SUMMARY << EOF
-          ## 🔐 Akses SSH Server (Sisa: ${REMAINING} jam)
+          cat >> $GITHUB_STEP_SUMMARY << 'EOF'
+          ## 🔐 SSH SERVER AKTIF!
 
+          ### 🖥️ Spesifikasi Server
+          | Komponen | Detail |
+          |----------|--------|
+          | **CPU Model** | `CPU_MODEL` |
+          | **CPU Cores** | `CPU_CORES` Core |
+          | **Total RAM** | `TOTAL_RAM` |
+          | **Requested CPU** | `REQUESTED_CPU` Core |
+          | **Requested RAM** | `REQUESTED_RAM` GB |
+
+          ### 🔑 Akses SSH
           | Field | Value |
           |-------|-------|
-          | **Username** | \`root\` |
-          | **Password** | \`${ROOT_PASS}\` |
-          | **Tunnel Host** | \`${TUNNEL_HOST}\` |
-          | **Port** | \`443\` |
-          | **Sisa Durasi** | ${REMAINING} jam |
+          | **IP Publik** | `PUBLIC_IP` |
+          | **Port** | `443` |
+          | **Username** | `root` |
+          | **Password** | `ROOT_PASS` |
+          | **Cloudflare Tunnel** | `TUNNEL_HOST` |
+          | **Sisa Durasi** | `REMAINING` jam |
 
           ### ✅ Cara SSH
-          \`\`\`bash
-          ssh -o ProxyCommand="cloudflared access tcp --hostname ${TUNNEL_HOST}" root@${TUNNEL_HOST}
-          \`\`\`
+
+          **Opsi 1 - Langsung (via IP):**
+          ```bash
+          ssh -p 443 root@PUBLIC_IP
+          ```
+
+          **Opsi 2 - Via Cloudflare Tunnel (jika IP tidak bisa):**
+          ```bash
+          ssh -o ProxyCommand="cloudflared access tcp --hostname TUNNEL_HOST" root@TUNNEL_HOST
+          ```
           EOF
 
-          echo "╔══════════════════════════════════════════════════════════╗"
-          echo "║              🔐 SSH ACCESS (SISA: ${REMAINING} JAM)     ║"
-          echo "╠══════════════════════════════════════════════════════════╣"
-          printf "║ Tunnel Host  : %-40s║\n" "${TUNNEL_HOST}"
-          printf "║ Password     : %-40s║\n" "${ROOT_PASS}"
-          echo "╠══════════════════════════════════════════════════════════╣"
-          echo "║ ✅ SSH: ssh -o ProxyCommand=\"cloudflared access tcp     ║"
-          echo "║        --hostname ${TUNNEL_HOST}\" root@${TUNNEL_HOST}  ║"
-          echo "╚══════════════════════════════════════════════════════════╝"
+          # Replace variables
+          sed -i "s/PUBLIC_IP/${PUBLIC_IP}/g" $GITHUB_STEP_SUMMARY
+          sed -i "s/TUNNEL_HOST/${TUNNEL_HOST}/g" $GITHUB_STEP_SUMMARY
+          sed -i "s/ROOT_PASS/${ROOT_PASS}/g" $GITHUB_STEP_SUMMARY
+          sed -i "s/REMAINING/${REMAINING}/g" $GITHUB_STEP_SUMMARY
+          sed -i "s/CPU_CORES/${CPU_CORES}/g" $GITHUB_STEP_SUMMARY
+          sed -i "s/CPU_MODEL/${CPU_MODEL}/g" $GITHUB_STEP_SUMMARY
+          sed -i "s/TOTAL_RAM/${TOTAL_RAM}/g" $GITHUB_STEP_SUMMARY
+          sed -i "s/REQUESTED_CPU/${REQUESTED_CPU}/g" $GITHUB_STEP_SUMMARY
+          sed -i "s/REQUESTED_RAM/${REQUESTED_RAM}/g" $GITHUB_STEP_SUMMARY
+
+          echo ""
+          echo "╔════════════════════════════════════════════════════════════════╗"
+          echo "║                    🔐 SSH SERVER AKTIF!                       ║"
+          echo "╠════════════════════════════════════════════════════════════════╣"
+          printf "║ %-58s ║\n" "📌 IP Publik   : ${PUBLIC_IP}"
+          printf "║ %-58s ║\n" "📌 Port        : 443"
+          printf "║ %-58s ║\n" "📌 User        : root"
+          printf "║ %-58s ║\n" "📌 Pass        : ${ROOT_PASS}"
+          printf "║ %-58s ║\n" "📌 Tunnel      : ${TUNNEL_HOST}"
+          printf "║ %-58s ║\n" "📌 Sisa Waktu  : ${REMAINING} jam"
+          echo "╠════════════════════════════════════════════════════════════════╣"
+          printf "║ %-58s ║\n" "🖥️ CPU         : ${CPU_MODEL} (${CPU_CORES} Core)"
+          printf "║ %-58s ║\n" "🖥️ RAM         : ${TOTAL_RAM}"
+          echo "╠════════════════════════════════════════════════════════════════╣"
+          echo "║ ✅ SSH Command (via IP):                                       ║"
+          printf "║ %-58s ║\n" "ssh -p 443 root@${PUBLIC_IP}"
+          echo "║ ✅ SSH Command (via Tunnel):                                  ║"
+          printf "║ %-58s ║\n" "ssh -o ProxyCommand=\"cloudflared access tcp --hostname ${TUNNEL_HOST}\" root@${TUNNEL_HOST}"
+          echo "╚════════════════════════════════════════════════════════════════╝"
+          echo ""
 
       - name: Keep Alive & Update State
         if: steps.check.outputs.timeout == 'false'
@@ -141,7 +245,7 @@ jobs:
           STATE_FILE="/tmp/ssh_state"
           SLEEP_HOURS=1
           
-          while [ $(cat "$STATE_FILE") -gt 0 ]; do
+          while [ -f "$STATE_FILE" ] && [ $(cat "$STATE_FILE") -gt 0 ]; do
             CURRENT=$(cat "$STATE_FILE")
             NEW=$((CURRENT - SLEEP_HOURS))
             
@@ -154,7 +258,7 @@ jobs:
             
             if [ "$NEW" -eq 0 ]; then
               echo "⏰ Waktu habis!"
-              rm -f "$STATE_FILE" /tmp/tunnel_host /tmp/root_pass
+              rm -f "$STATE_FILE" /tmp/tunnel_host /tmp/root_pass /tmp/public_ip
               break
             fi
             
@@ -170,6 +274,7 @@ jobs:
             /tmp/ssh_state
             /tmp/tunnel_host
             /tmp/root_pass
+            /tmp/public_ip
           retention-days: 30
 
       - name: Auto Restart on Failure
@@ -181,4 +286,4 @@ jobs:
             -H "Authorization: token ${{ secrets.GITHUB_TOKEN }}" \
             -H "Accept: application/vnd.github.v3+json" \
             https://api.github.com/repos/${{ github.repository }}/actions/workflows/${{ github.workflow }}/dispatches \
-            -d '{"ref":"main","inputs":{"duration":"${{ github.event.inputs.duration }}","password":"${{ github.event.inputs.password }}"}}'
+            -d '{"ref":"main","inputs":{"duration":"${{ github.event.inputs.duration }}","password":"${{ github.event.inputs.password }}","cpu":"${{ github.event.inputs.cpu }}","ram":"${{ github.event.inputs.ram }}"}}'
