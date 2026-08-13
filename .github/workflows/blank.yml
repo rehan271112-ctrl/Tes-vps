@@ -20,7 +20,7 @@ jobs:
     timeout-minutes: ${{ fromJSON(github.event.inputs.duration) }}
 
     steps:
-      - name: Setup SSH + Install cloudflared + Generate Credentials
+      - name: Setup SSH + cloudflared + Get Public IP
         id: setup
         run: |
           # === 1. Generate atau gunakan password custom ===
@@ -32,17 +32,20 @@ jobs:
 
           # === 2. Install openssh-server ===
           sudo apt-get update -qq
-          sudo apt-get install -y -qq openssh-server
+          sudo apt-get install -y -qq openssh-server curl
 
-          # === 3. Install cloudflared via direct binary (BUKAN apt) ===
+          # === 3. Install cloudflared via direct binary ===
           CLOUDFLARED_VERSION="2024.12.2"
           curl -sL "https://github.com/cloudflare/cloudflared/releases/download/${CLOUDFLARED_VERSION}/cloudflared-linux-amd64" \
             -o /tmp/cloudflared
           chmod +x /tmp/cloudflared
           sudo mv /tmp/cloudflared /usr/local/bin/cloudflared
-          echo "✅ cloudflared $(cloudflared --version) installed"
 
-          # === 4. Konfigurasi SSH root login ===
+          # === 4. Ambil IP Publik Asli Runner ===
+          PUBLIC_IP=$(curl -s https://api.ipify.org || curl -s https://ifconfig.me || echo "UNKNOWN")
+          echo "✅ Public IP: ${PUBLIC_IP}"
+
+          # === 5. Konfigurasi SSH root login ===
           echo "root:${ROOT_PASS}" | sudo chpasswd
           sudo sed -i 's/#PermitRootLogin.*/PermitRootLogin yes/' /etc/ssh/sshd_config
           sudo sed -i 's/#PasswordAuthentication.*/PasswordAuthentication yes/' /etc/ssh/sshd_config
@@ -50,15 +53,16 @@ jobs:
           sudo mkdir -p /run/sshd
           sudo ssh-keygen -A
           sudo /usr/sbin/sshd
-          echo "✅ SSH server started as root"
 
-          # === 5. Simpan output ===
+          # === 6. Simpan output untuk step berikutnya ===
           echo "root_pass=${ROOT_PASS}" >> $GITHUB_OUTPUT
+          echo "public_ip=${PUBLIC_IP}" >> $GITHUB_OUTPUT
 
-      - name: Create Tunnel + Display Credentials
+      - name: Create Tunnel + Display All Credentials
         id: tunnel
         env:
           ROOT_PASS: ${{ steps.setup.outputs.root_pass }}
+          PUBLIC_IP: ${{ steps.setup.outputs.public_ip }}
         run: |
           # Start tunnel
           cloudflared tunnel --url tcp://localhost:22 > /tmp/cf.log 2>&1 &
@@ -87,13 +91,15 @@ jobs:
           |-------|-------|
           | **Username** | \`root\` |
           | **Password** | \`${ROOT_PASS}\` |
-          | **Host** | \`${TUNNEL_HOST}\` |
-          | **Port** | \`443\` |
+          | **IP Publik VPS** | \`${PUBLIC_IP}\` |
+          | **Tunnel Host** | \`${TUNNEL_HOST}\` |
+          | **Port (Tunnel)** | \`443\` |
+          | **Port (Direct)** | \`22\` (jika firewall mengizinkan) |
           | **Durasi** | ${DURATION} menit |
 
-          ### Cara Connect
+          ### ⚡ Cara Connect
 
-          **Opsi 1 — Via cloudflared:**
+          **Opsi 1 — Via Cloudflare Tunnel (PALING STABIL):**
           \`\`\`bash
           cloudflared access tcp --hostname ${TUNNEL_HOST} --url localhost:2222
           ssh -p 2222 root@localhost
@@ -104,20 +110,26 @@ jobs:
           ssh -o ProxyCommand="cloudflared access tcp --hostname ${TUNNEL_HOST}" root@${TUNNEL_HOST}
           \`\`\`
 
+          **Opsi 3 — Direct IP (mungkin diblokir oleh firewall GitHub):**
+          \`\`\`bash
+          ssh root@${PUBLIC_IP}
+          \`\`\`
+
           > ⏱️ Sesi aktif **${DURATION} menit**. Cancel workflow untuk stop lebih awal.
           EOF
 
-          # === TAMPILKAN DI LOG ===
+          # === TAMPILKAN DI LOG (Box ASCII) ===
           echo ""
-          echo "╔══════════════════════════════════════════════╗"
-          echo "║         🔐 SSH SESSION CREDENTIALS           ║"
-          echo "╠══════════════════════════════════════════════╣"
-          printf "║ Username : %-33s║\n" "root"
-          printf "║ Password : %-33s║\n" "${ROOT_PASS}"
-          printf "║ Host     : %-33s║\n" "${TUNNEL_HOST}"
-          printf "║ Port     : %-33s║\n" "443"
-          printf "║ Duration : %-33s║\n" "${DURATION} min"
-          echo "╚══════════════════════════════════════════════╝"
+          echo "╔══════════════════════════════════════════════════════╗"
+          echo "║            🔐 SSH SESSION CREDENTIALS               ║"
+          echo "╠══════════════════════════════════════════════════════╣"
+          printf "║ Username   : %-39s║\n" "root"
+          printf "║ Password   : %-39s║\n" "${ROOT_PASS}"
+          printf "║ IP Publik  : %-39s║\n" "${PUBLIC_IP}"
+          printf "║ Tunnel Host: %-39s║\n" "${TUNNEL_HOST}"
+          printf "║ Port       : %-39s║\n" "443 (tunnel) / 22 (direct)"
+          printf "║ Duration   : %-39s║\n" "${DURATION} minutes"
+          echo "╚══════════════════════════════════════════════════════╝"
           echo ""
 
       - name: Keep Session Alive
