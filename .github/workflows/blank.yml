@@ -1,4 +1,4 @@
-name: SSH Debug Session
+name: by rehan
 
 on:
   workflow_dispatch:
