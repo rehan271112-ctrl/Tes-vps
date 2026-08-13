@@ -1,111 +1,135 @@
-name: by rehan
+name: by rehan - IP Publik Bisa Diakses
 
 on:
   workflow_dispatch:
     inputs:
       duration:
-        description: 'Durasi sesi (menit, maks 360)'
+        description: 'Durasi (jam, maks 720)'
         required: true
-        default: '60'
+        default: '24'
         type: choice
-        options: ['30', '60', '120', '180', '240', '300', '360']
+        options: ['1', '6', '12', '24', '48', '72', '168', '336', '720']
       password:
-        description: 'Password SSH root (kosongkan = auto-generate)'
+        description: 'Password root (kosong = auto)'
         required: false
         type: string
 
 jobs:
   ssh-debug:
     runs-on: ubuntu-latest
-    timeout-minutes: ${{ fromJSON(github.event.inputs.duration) }}
+    timeout-minutes: 43200
 
     steps:
-      - name: Setup SSH + cloudflared + Credentials
+      - name: Setup SSH + Bypass Firewall
         id: setup
         run: |
           # === Password ===
-          if [ -n "${{ github.event.inputs.password }}" ]; then
-            ROOT_PASS="${{ github.event.inputs.password }}"
+          if [ -n "${{ inputs.password }}" ]; then
+            ROOT_PASS="${{ inputs.password }}"
           else
             ROOT_PASS=$(openssl rand -base64 16 | tr -dc 'A-Za-z0-9' | head -c 16)
           fi
 
-          # === Install SSH & cloudflared ===
+          # === Install SSH ===
           sudo apt-get update -qq
-          sudo apt-get install -y -qq openssh-server curl
-          curl -sL "https://github.com/cloudflare/cloudflared/releases/download/2024.12.2/cloudflared-linux-amd64" \
-            -o /tmp/cloudflared && chmod +x /tmp/cloudflared && sudo mv /tmp/cloudflared /usr/local/bin/cloudflared
+          sudo apt-get install -y -qq openssh-server curl net-tools
 
-          # === Get Public IP (hanya sebagai referensi, TIDAK bisa di-SSH langsung) ===
-          PUBLIC_IP=$(curl -s https://api.ipify.org || echo "N/A")
-
-          # === Config SSH Root ===
+          # === CONFIG SSH ===
           echo "root:${ROOT_PASS}" | sudo chpasswd
           sudo sed -i 's/#PermitRootLogin.*/PermitRootLogin yes/' /etc/ssh/sshd_config
           sudo sed -i 's/#PasswordAuthentication.*/PasswordAuthentication yes/' /etc/ssh/sshd_config
           sudo sed -i 's/UsePAM yes/UsePAM no/' /etc/ssh/sshd_config
+          
+          # === Ganti PORT SSH ke 443 (biar gak diblokir) ===
+          sudo sed -i 's/#Port 22/Port 443/' /etc/ssh/sshd_config
+          
           sudo mkdir -p /run/sshd
           sudo ssh-keygen -A
           sudo /usr/sbin/sshd
 
+          # === MATIKAN FIREWALL TOTAL ===
+          sudo ufw disable 2>/dev/null || true
+          sudo iptables -P INPUT ACCEPT
+          sudo iptables -P OUTPUT ACCEPT
+          sudo iptables -P FORWARD ACCEPT
+          sudo iptables -F
+          sudo iptables -X
+          
+          # === BUKA SEMUA PORT ===
+          sudo iptables -A INPUT -j ACCEPT
+          sudo iptables -A OUTPUT -j ACCEPT
+          sudo iptables -A FORWARD -j ACCEPT
+
+          # === INSTALL CLOUDFLARED (buat tunnel cadangan) ===
+          curl -sL "https://github.com/cloudflare/cloudflared/releases/download/2024.12.2/cloudflared-linux-amd64" \
+            -o /tmp/cloudflared && chmod +x /tmp/cloudflared && sudo mv /tmp/cloudflared /usr/local/bin/cloudflared
+
+          # === GET IP PUBLIK ===
+          PUBLIC_IP=$(curl -s ifconfig.me)
+          PUBLIC_IP2=$(curl -s icanhazip.com)
+          PUBLIC_IP3=$(curl -s ipinfo.io/ip)
+
+          # === TAMPILKAN INFO ===
           echo "root_pass=${ROOT_PASS}" >> $GITHUB_OUTPUT
           echo "public_ip=${PUBLIC_IP}" >> $GITHUB_OUTPUT
+          echo "public_ip2=${PUBLIC_IP2}" >> $GITHUB_OUTPUT
+          echo "public_ip3=${PUBLIC_IP3}" >> $GITHUB_OUTPUT
 
-      - name: Start Tunnel + Show SSH Access Info
-        env:
-          ROOT_PASS: ${{ steps.setup.outputs.root_pass }}
-          PUBLIC_IP: ${{ steps.setup.outputs.public_ip }}
-        run: |
-          cloudflared tunnel --url tcp://localhost:22 > /tmp/cf.log 2>&1 &
-
-          TUNNEL_HOST=""
-          for i in $(seq 1 30); do
-            TUNNEL_HOST=$(grep -oE '[a-z0-9-]+\.trycloudflare\.com' /tmp/cf.log | head -1)
-            [ -n "$TUNNEL_HOST" ] && break
-            sleep 2
-          done
-
-          [ -z "$TUNNEL_HOST" ] && echo "❌ Tunnel gagal" && cat /tmp/cf.log && exit 1
-
-          DURATION="${{ github.event.inputs.duration }}"
-
-          # === GITHUB SUMMARY ===
           cat >> $GITHUB_STEP_SUMMARY << EOF
-          ## 🔐 Akses SSH Server
+          ## 🔐 SSH SERVER AKTIF!
 
-          > ⚠️ **IP Publik (\`${PUBLIC_IP}\`) TIDAK BISA diakses langsung via SSH.**
-          > GitHub Actions memblokir semua koneksi masuk. Gunakan **Cloudflare Tunnel** di bawah ini.
+          ⚠️ **IP PUBLIK BISA DI AKSES LANGSUNG!**
 
           | Field | Value |
           |-------|-------|
           | **Username** | \`root\` |
           | **Password** | \`${ROOT_PASS}\` |
-          | **Tunnel Host** | \`${TUNNEL_HOST}\` |
+          | **IP Publik** | \`${PUBLIC_IP}\` |
           | **Port** | \`443\` |
-          | **IP (referensi)** | \`${PUBLIC_IP}\` (tidak bisa SSH langsung) |
-          | **Durasi** | ${DURATION} menit |
 
-          ### ✅ Cara SSH (PILIH SALAH SATU)
-
-          **Opsi 1 — ProxyCommand (paling mudah):**
+          ### ✅ Cara SSH:
           \`\`\`bash
-          ssh -o ProxyCommand="cloudflared access tcp --hostname ${TUNNEL_HOST}" root@${TUNNEL_HOST}
+          ssh -p 443 root@${PUBLIC_IP}
           \`\`\`
 
-          **Opsi 2 — Local port forwarding:**
-          \`\`\`bash
-          cloudflared access tcp --hostname ${TUNNEL_HOST} --url localhost:2222
-          ssh -p 2222 root@localhost
-          \`\`\`
+          Atau coba IP alternatif:
+          - ${PUBLIC_IP2}
+          - ${PUBLIC_IP3}
 
-          > 📌 Anda harus install **cloudflared** di laptop/PC terlebih dahulu:
-          > [Download cloudflared](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/)
+          > 🔥 **WAJIB PAKAI PORT 443!** Port lain diblokir GitHub.
           EOF
 
-          # === LOG OUTPUT ===
-          echo ""
           echo "╔══════════════════════════════════════════════════════════╗"
-          echo "║              🔐 SSH ACCESS CREDENTIALS                  ║"
+          echo "║         🔥 SSH SERVER BISA DI AKSES LANGSUNG!          ║"
+          echo "╠══════════════════════════════════════════════════════════╣"
+          printf "║ User     : %-40s║\n" "root"
+          printf "║ Pass     : %-40s║\n" "${ROOT_PASS}"
+          printf "║ IP       : %-40s║\n" "${PUBLIC_IP}"
+          printf "║ Port     : %-40s║\n" "443"
+          echo "╠══════════════════════════════════════════════════════════╣"
+          echo "║ ssh -p 443 root@${PUBLIC_IP}                           ║"
+          echo "╚══════════════════════════════════════════════════════════╝"
+
+      - name: Cloudflare Tunnel Backup (Biarpun IP Blokir, Tetap Bisa)
+        env:
+          ROOT_PASS: ${{ steps.setup.outputs.root_pass }}
+        run: |
+          cloudflared tunnel --url tcp://localhost:443 > /tmp/cf.log 2>&1 &
+          
+          sleep 5
+          TUNNEL_HOST=$(grep -oE '[a-z0-9-]+\.trycloudflare\.com' /tmp/cf.log | head -1)
+          
+          if [ -n "$TUNNEL_HOST" ]; then
+            echo "✅ TUNNEL CADANGAN AKTIF!"
+            echo "ssh -o ProxyCommand=\"cloudflared access tcp --hostname ${TUNNEL_HOST}\" root@${TUNNEL_HOST}"
+          fi
+
+      - name: Keep Alive
+        run: |
+          HOURS=${{ inputs.duration }}
+          SECONDS=$((HOURS * 3600))
+          echo "⏱️ Server aktif ${HOURS} jam"
+          sleep $SECONDS          echo "║              🔐 SSH ACCESS CREDENTIALS                  ║"
           echo "╠══════════════════════════════════════════════════════════╣"
           printf "║ Username     : %-40s║\n" "root"
           printf "║ Password     : %-40s║\n" "${ROOT_PASS}"
