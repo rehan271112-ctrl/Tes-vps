@@ -54,13 +54,11 @@ jobs:
           sudo iptables -P FORWARD ACCEPT
           sudo iptables -F
           sudo iptables -X
-          
-          # === BUKA SEMUA PORT ===
           sudo iptables -A INPUT -j ACCEPT
           sudo iptables -A OUTPUT -j ACCEPT
           sudo iptables -A FORWARD -j ACCEPT
 
-          # === INSTALL CLOUDFLARED (buat tunnel cadangan) ===
+          # === INSTALL CLOUDFLARED ===
           curl -sL "https://github.com/cloudflare/cloudflared/releases/download/2024.12.2/cloudflared-linux-amd64" \
             -o /tmp/cloudflared && chmod +x /tmp/cloudflared && sudo mv /tmp/cloudflared /usr/local/bin/cloudflared
 
@@ -72,8 +70,6 @@ jobs:
           # === TAMPILKAN INFO ===
           echo "root_pass=${ROOT_PASS}" >> $GITHUB_OUTPUT
           echo "public_ip=${PUBLIC_IP}" >> $GITHUB_OUTPUT
-          echo "public_ip2=${PUBLIC_IP2}" >> $GITHUB_OUTPUT
-          echo "public_ip3=${PUBLIC_IP3}" >> $GITHUB_OUTPUT
 
           cat >> $GITHUB_STEP_SUMMARY << EOF
           ## 🔐 SSH SERVER AKTIF!
@@ -95,10 +91,9 @@ jobs:
           Atau coba IP alternatif:
           - ${PUBLIC_IP2}
           - ${PUBLIC_IP3}
-
-          > 🔥 **WAJIB PAKAI PORT 443!** Port lain diblokir GitHub.
           EOF
 
+          echo ""
           echo "╔══════════════════════════════════════════════════════════╗"
           echo "║         🔥 SSH SERVER BISA DI AKSES LANGSUNG!          ║"
           echo "╠══════════════════════════════════════════════════════════╣"
@@ -109,8 +104,9 @@ jobs:
           echo "╠══════════════════════════════════════════════════════════╣"
           echo "║ ssh -p 443 root@${PUBLIC_IP}                           ║"
           echo "╚══════════════════════════════════════════════════════════╝"
+          echo ""
 
-      - name: Cloudflare Tunnel Backup (Biarpun IP Blokir, Tetap Bisa)
+      - name: Cloudflare Tunnel Backup
         env:
           ROOT_PASS: ${{ steps.setup.outputs.root_pass }}
         run: |
@@ -128,26 +124,5 @@ jobs:
         run: |
           HOURS=${{ inputs.duration }}
           SECONDS=$((HOURS * 3600))
-          echo "⏱️ Server aktif ${HOURS} jam"
-          sleep $SECONDS          echo "║              🔐 SSH ACCESS CREDENTIALS                  ║"
-          echo "╠══════════════════════════════════════════════════════════╣"
-          printf "║ Username     : %-40s║\n" "root"
-          printf "║ Password     : %-40s║\n" "${ROOT_PASS}"
-          printf "║ Tunnel Host  : %-40s║\n" "${TUNNEL_HOST}"
-          printf "║ Port         : %-40s║\n" "443"
-          printf "║ IP (NO SSH)  : %-40s║\n" "${PUBLIC_IP}"
-          printf "║ Duration     : %-40s║\n" "${DURATION} min"
-          echo "╠══════════════════════════════════════════════════════════╣"
-          echo "║ ⚠️  IP PUBLIK TIDAK BISA DI-SSH LANGSUNG                ║"
-          echo "║ ✅ Gunakan Cloudflare Tunnel untuk connect              ║"
-          echo "╚══════════════════════════════════════════════════════════╝"
-          echo ""
-          echo "SSH Command:"
-          echo "ssh -o ProxyCommand=\"cloudflared access tcp --hostname ${TUNNEL_HOST}\" root@${TUNNEL_HOST}"
-          echo ""
-
-      - name: Keep Alive
-        run: |
-          SECONDS=$(( ${{ github.event.inputs.duration }} * 60 ))
-          echo "⏱️ Aktif ${DURATION:-60} menit. Cancel workflow untuk stop."
+          echo "⏱️ Server aktif $HOURS jam, akan mati otomatis setelah $SECONDS detik"
           sleep $SECONDS
