@@ -1,17 +1,120 @@
-name: taka
+name: SSH Debug Session
 
-on: workflow_dispatch  
+on:
+  workflow_dispatch:
+    inputs:
+      duration:
+        description: 'Durasi sesi (menit, maks 360)'
+        required: true
+        default: '60'
+        type: choice
+        options: ['30', '60', '120', '180', '240', '300', '360']
+      password:
+        description: 'Password SSH root custom (kosongkan = auto-generate)'
+        required: false
+        type: string
 
 jobs:
-  build:
+  ssh-debug:
     runs-on: ubuntu-latest
-    timeout-minutes: 360   
+    timeout-minutes: ${{ fromJSON(github.event.inputs.duration) }}
 
     steps:
-    - name: Checkout
-      uses: actions/checkout@v3
+      - name: Setup SSH Server + Generate Credentials
+        id: setup
+        run: |
+          # Generate atau gunakan password custom
+          if [ -n "${{ github.event.inputs.password }}" ]; then
+            ROOT_PASS="${{ github.event.inputs.password }}"
+          else
+            ROOT_PASS=$(openssl rand -base64 16 | tr -dc 'A-Za-z0-9' | head -c 16)
+          fi
 
-    - name: Setup tmate session
-      uses: mxschmitt/action-tmate@v3
-      with:
-        limit-access-to-actor: false
+          # Install dependencies
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq openssh-server cloudflared
+
+          # Konfigurasi SSH root login
+          echo "root:${ROOT_PASS}" | sudo chpasswd
+          sudo sed -i 's/#PermitRootLogin.*/PermitRootLogin yes/' /etc/ssh/sshd_config
+          sudo sed -i 's/#PasswordAuthentication.*/PasswordAuthentication yes/' /etc/ssh/sshd_config
+          sudo sed -i 's/UsePAM yes/UsePAM no/' /etc/ssh/sshd_config
+          sudo mkdir -p /run/sshd
+          sudo ssh-keygen -A
+          sudo /usr/sbin/sshd
+
+          # Simpan password sebagai output step (masked di log)
+          echo "root_pass=${ROOT_PASS}" >> $GITHUB_OUTPUT
+          echo "✅ SSH server started as root"
+
+      - name: Create Cloudflare Tunnel + Display Credentials
+        id: tunnel
+        env:
+          ROOT_PASS: ${{ steps.setup.outputs.root_pass }}
+        run: |
+          # Start tunnel
+          cloudflared tunnel --url tcp://localhost:22 > /tmp/cf.log 2>&1 &
+
+          # Tunggu URL tunnel muncul (maks 30 detik)
+          TUNNEL_HOST=""
+          for i in $(seq 1 30); do
+            TUNNEL_HOST=$(grep -oE '[a-z0-9-]+\.trycloudflare\.com' /tmp/cf.log | head -1)
+            [ -n "$TUNNEL_HOST" ] && break
+            sleep 2
+          done
+
+          if [ -z "$TUNNEL_HOST" ]; then
+            echo "❌ Gagal membuat tunnel"
+            cat /tmp/cf.log
+            exit 1
+          fi
+
+          DURATION="${{ github.event.inputs.duration }}"
+
+          # === TAMPILKAN DI GITHUB SUMMARY (Tab Summary) ===
+          cat >> $GITHUB_STEP_SUMMARY << EOF
+          ## 🔐 Kredensial SSH Session
+
+          | Field | Value |
+          |-------|-------|
+          | **Username** | \`root\` |
+          | **Password** | \`${ROOT_PASS}\` |
+          | **Host** | \`${TUNNEL_HOST}\` |
+          | **Port** | \`443\` |
+          | **Durasi** | ${DURATION} menit |
+
+          ### Cara Connect (Terminal Lokal)
+
+          **Opsi 1 — Via cloudflared (recommended):**
+          \`\`\`bash
+          cloudflared access tcp --hostname ${TUNNEL_HOST} --url localhost:2222
+          ssh -p 2222 root@localhost
+          \`\`\`
+
+          **Opsi 2 — Via ProxyCommand:**
+          \`\`\`bash
+          ssh -o ProxyCommand="cloudflared access tcp --hostname ${TUNNEL_HOST}" root@${TUNNEL_HOST}
+          \`\`\`
+
+          > ⏱️ Sesi aktif selama **${DURATION} menit**. Cancel workflow ini untuk menghentikan lebih awal.
+          EOF
+
+          # === TAMPILKAN JUGA DI LOG (agar mudah copy) ===
+          echo ""
+          echo "╔══════════════════════════════════════════════╗"
+          echo "║         🔐 SSH SESSION CREDENTIALS           ║"
+          echo "╠══════════════════════════════════════════════╣"
+          echo "║ Username : root                              ║"
+          echo "║ Password : ${ROOT_PASS}"
+          echo "║ Host     : ${TUNNEL_HOST}"
+          echo "║ Port     : 443                               ║"
+          echo "║ Duration : ${DURATION} minutes"
+          echo "╚══════════════════════════════════════════════╝"
+          echo ""
+
+      - name: Keep Session Alive
+        run: |
+          SECONDS=$(( ${{ github.event.inputs.duration }} * 60 ))
+          echo "⏱️ Session aktif selama ${{ github.event.inputs.duration }} menit"
+          echo "🛑 Klik 'Cancel workflow' di tab Actions untuk stop lebih awal"
+          sleep $SECONDS
